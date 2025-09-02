@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Entropical Storm</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: #000;
+        }
+        canvas { display: block; }
+        #loading-overlay {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            background-color: #000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #ccc;
+            font-family: 'Courier New', Courier, monospace;
+            font-size: 1.2em;
+            transition: opacity 1.5s ease-out;
+            opacity: 1;
+            z-index: 10;
+        }
+    </style>
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.165.0/examples/jsm/",
+            "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+        }
+    }
+    </script>
+</head>
+<body>
+    <div id="loading-overlay">Loading Scene...</div>
+    <script type="module">
+        import * as THREE from 'three';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+        import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
+        import * as CANNON from 'cannon-es';
+
+        // --- Scene Setup ---
+        let scene, camera, renderer, composer, clock;
+        let coconutMesh, coconutBody, rain;
+        let grassMaterial;
+        let lightningFlash;
+        let wind = new THREE.Vector3();
+        let windTarget = new THREE.Vector3();
+        let nextWindChange = 0;
+        let cameraVelocity = new THREE.Vector3();
+        
+        scene = new THREE.Scene();
+        camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setClearColor(0x000000);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.3;
+        document.body.appendChild(renderer.domElement);
+
+        const fogColor = 0x101510;
+        scene.background = new THREE.Color(fogColor);
+        scene.fog = new THREE.FogExp2(fogColor, 0.015);
+
+        // --- Lighting ---
+        scene.add(new THREE.AmbientLight(0x404040, 7.0));
+        const hemisphereLight = new THREE.HemisphereLight(0x809080, 0x101020, 25);
+        scene.add(hemisphereLight);
+        lightningFlash = new THREE.DirectionalLight(0xaaaaff, 0);
+        scene.add(lightningFlash);
+        
+        // --- Physics World ---
+        const world = new CANNON.World({
+            gravity: new CANNON.Vec3(0, -9.82, 0) // Gravity is on
+        });
+        
+        // Ground plane for physics
+        const groundCannonMaterial = new CANNON.Material('ground');
+        const groundShape = new CANNON.Plane();
+        const groundBody = new CANNON.Body({ mass: 0, material: groundCannonMaterial });
+        groundBody.addShape(groundShape);
+        groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+        world.addBody(groundBody);
+
+        // --- Landscape (from index.html) ---
+        function createRealisticRockGeometry(radius, detail) {
+            const geo = new THREE.SphereGeometry(radius, detail, detail);
+            const tempVector = new THREE.Vector3();
+            const posAttr = geo.getAttribute('position');
+            for (let i = 0; i < posAttr.count; i++) {
+                tempVector.fromBufferAttribute(posAttr, i);
+                const noise = 0.2 + Math.random() * 0.8;
+                tempVector.normalize().multiplyScalar(radius * (1 + (Math.random() - 0.5) * noise));
+                posAttr.setXYZ(i, tempVector.x, tempVector.y, tempVector.z);
+            }
+            geo.computeVertexNormals();
+            return geo;
+        }
+
+        function createLandscape() {
+            const grassCount = 200000;
+            const bladeWidth = 0.05;
+            const bladeHeight = 0.8;
+            const grassClumpGeo = new THREE.PlaneGeometry(bladeWidth, bladeHeight, 1, 5);
+            grassClumpGeo.translate(0, bladeHeight / 2, 0);
+
+            grassMaterial = new THREE.MeshStandardMaterial({
+                color: 0x6B8E23, side: THREE.DoubleSide, roughness: 0.1,
+            });
+
+            grassMaterial.onBeforeCompile = (shader) => {
+                shader.uniforms.uTime = { value: 0 };
+                shader.uniforms.uWindDirection = { value: new THREE.Vector3() };
+                shader.uniforms.uWindStrength = { value: 0 };
+                shader.vertexShader = 'uniform float uTime;\n' + 'uniform vec3 uWindDirection;\n' + 'uniform float uWindStrength;\n' + shader.vertexShader;
+                shader.vertexShader = shader.vertexShader.replace(
+                    '#include <begin_vertex>',
+                    `#include <begin_vertex>
+                    float noise1 = (sin(instanceMatrix[3].x * 0.4 + uTime * 0.7) + cos(instanceMatrix[3].z * 0.3 + uTime * 0.7)) * 0.5 + 0.5;
+                    float bendAngle = noise1 * uWindStrength * 0.9;
+                    float heightFactor = position.y / 1.0;
+                    float vertexBendAngle = bendAngle * pow(heightFactor, 2.0);
+                    float newY = transformed.y * cos(vertexBendAngle);
+                    float sidewaysOffset = transformed.y * sin(vertexBendAngle);
+                    vec3 displacement = normalize(uWindDirection) * sidewaysOffset;
+                    transformed.x += displacement.x;
+                    transformed.z += displacement.z;
+                    transformed.y = newY;`
+                );
+                grassMaterial.userData.shader = shader;
+            };
+
+            const grassMesh = new THREE.InstancedMesh(grassClumpGeo, grassMaterial, grassCount);
+            scene.add(grassMesh);
+
+            const dummy = new THREE.Object3D();
+            for (let i = 0; i < grassCount; i++) {
+                dummy.position.set((Math.random() - 0.5) * 190, 0, (Math.random() - 0.5) * 190);
+                dummy.rotation.y = Math.random() * Math.PI * 2;
+                const scale = 0.8 + Math.random() * 0.7;
+                dummy.scale.set(scale, scale, scale);
+                dummy.updateMatrix();
+                grassMesh.setMatrixAt(i, dummy.matrix);
+            }
+            grassMesh.instanceMatrix.needsUpdate = true;
+
+            const rockMaterial = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 1.0 });
+            for (let i = 0; i < 200; i++) {
+                const radius = 0.5 + Math.random() * 3.0;
+                const geo = createRealisticRockGeometry(radius, 8);
+                const rock = new THREE.Mesh(geo, rockMaterial);
+                const posY = -radius * (0.1 + Math.random() * 0.5);
+                rock.position.set((Math.random() - 0.5) * 250, posY, (Math.random() - 0.5) * 250);
+                rock.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+                scene.add(rock);
+            }
+        }
+        createLandscape();
+
+        // --- Rain (from index.html) ---
+        function createRain() {
+            const rainCount = 15000;
+            const positions = [], velocities = [];
+            for (let i = 0; i < rainCount; i++) {
+                positions.push((Math.random() - 0.5) * 200, Math.random() * 200, (Math.random() - 0.5) * 200);
+                velocities.push(60 + Math.random() * 40);
+            }
+            const rainGeo = new THREE.BufferGeometry();
+            rainGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+            rainGeo.setAttribute('velocity', new THREE.Float32BufferAttribute(velocities, 1));
+            const rainMat = new THREE.ShaderMaterial({
+                uniforms: { time: { value: 0.0 }, wind: { value: new THREE.Vector3() } },
+                vertexShader: `attribute float velocity; uniform float time; uniform vec3 wind; void main() { vec3 pos = position; pos.x += wind.x * (pos.y / 200.0); pos.z += wind.z * (pos.y / 200.0); pos.y = mod(pos.y - time * velocity, 200.0); vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0); gl_PointSize = 1.5; gl_Position = projectionMatrix * mvPosition; }`,
+                fragmentShader: `void main() { float len = length(gl_PointCoord - vec2(0.5, 0.5)); if (len > 0.5) discard; gl_FragColor = vec4(0.7, 0.7, 0.8, 0.5); }`,
+                transparent: true,
+            });
+            rain = new THREE.Points(rainGeo, rainMat);
+            scene.add(rain);
+        }
+        createRain();
+
+        // --- Coconut Setup ---
+        function setupCoconut(gltf) {
+            coconutMesh = gltf.scene;
+            coconutMesh.scale.set(1.0, 1.0, 1.0);
+            scene.add(coconutMesh);
+
+            const shape = new CANNON.Sphere(0.5);
+            coconutBody = new CANNON.Body({ mass: 50, shape: shape, material: groundCannonMaterial, linearDamping: 0.8, angularDamping: 0.8 });
+            coconutBody.position.set(0, 5, 15);
+            world.addBody(coconutBody);
+            
+            const loadingOverlay = document.getElementById('loading-overlay');
+            loadingOverlay.style.opacity = '0';
+            setTimeout(() => { loadingOverlay.style.display = 'none'; }, 1500);
+        }
+
+        const loader = new GLTFLoader();
+        loader.load('coconut.glb', setupCoconut, undefined, (error) => { console.error('An error happened', error); });
+        
+        // --- Post-Processing ---
+        const BWShader = {
+            uniforms: { "tDiffuse": { value: null } },
+            vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }`,
+            fragmentShader: `
+                uniform sampler2D tDiffuse; varying vec2 vUv;
+                void main() { 
+                    vec4 color = texture2D( tDiffuse, vUv ); 
+                    float gray = dot(color.rgb, vec3(0.299, 0.587, 0.114)); 
+                    float maxC = max(color.r, max(color.g, color.b));
+                    float minC = min(color.r, min(color.g, color.b));
+                    float saturation = maxC - minC;
+                    if (saturation > 0.15) {
+                        gl_FragColor = color;
+                    } else {
+                        gl_FragColor = vec4(vec3(gray), color.a);
+                    }
+                }`
+        };
+
+        composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+        composer.addPass(new ShaderPass(BWShader));
+        const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 2.5, 1, 0.2);
+        composer.addPass(bloomPass);
+
+        // --- Animation Loop ---
+        clock = new THREE.Clock();
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = Math.min(clock.getDelta(), 0.05);
+            const time = clock.getElapsedTime();
+
+            // Update wind
+            if (time > nextWindChange) {
+                const windStrength = 80; // Wind is stronger to push coconut on ground
+                windTarget.set((Math.random() - 0.5) * windStrength, 0, (Math.random() - 0.5) * windStrength);
+                nextWindChange = time + 3 + Math.random() * 4;
+            }
+            wind.lerp(windTarget, delta * 0.1);
+
+            // Update grass shader
+            if (grassMaterial && grassMaterial.userData.shader) {
+                grassMaterial.userData.shader.uniforms.uTime.value = time;
+                grassMaterial.userData.shader.uniforms.uWindDirection.value.copy(wind).normalize();
+                grassMaterial.userData.shader.uniforms.uWindStrength.value = wind.length() * 0.1;
+            }
+
+            // Update rain
+            rain.material.uniforms.time.value = time;
+            rain.material.uniforms.wind.value.copy(wind).multiplyScalar(0.1);
+            rain.position.x = camera.position.x;
+            rain.position.z = camera.position.z;
+
+            // Update lightning
+            if (Math.random() > 0.995 && lightningFlash.intensity === 0) {
+                lightningFlash.position.set(camera.position.x + (Math.random() - 0.5) * 200, 100, camera.position.z + (Math.random() - 0.5) * 200);
+                lightningFlash.intensity = 5 + Math.random() * 5;
+            }
+            lightningFlash.intensity = Math.max(0, lightningFlash.intensity - 10 * delta);
+            
+            if (coconutBody) {
+                // Apply wind force
+                coconutBody.applyForce(new CANNON.Vec3(wind.x, 0, wind.z), coconutBody.position);
+                world.step(1 / 60, delta, 3);
+                coconutMesh.position.copy(coconutBody.position);
+                coconutMesh.quaternion.copy(coconutBody.quaternion);
+
+                // Update Camera
+                const cameraOffset = new THREE.Vector3(0, 5, 12);
+                const targetPosition = new THREE.Vector3(coconutBody.position.x, coconutBody.position.y, coconutBody.position.z).add(cameraOffset);
+                const seekForce = new THREE.Vector3().subVectors(targetPosition, camera.position);
+                cameraVelocity.add(seekForce.multiplyScalar(delta * 0.2));
+                cameraVelocity.multiplyScalar(0.92); // Damping
+                camera.position.add(cameraVelocity.clone().multiplyScalar(delta));
+                camera.lookAt(coconutMesh.position);
+            }
+
+            composer.render(delta);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
+
